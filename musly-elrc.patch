@@ -1,0 +1,263 @@
+diff --git a/lib/screens/player/now_playing_screen.dart b/lib/screens/player/now_playing_screen.dart
+index bb61069..8c9a11c 100644
+--- a/lib/screens/player/now_playing_screen.dart
++++ b/lib/screens/player/now_playing_screen.dart
+@@ -143,14 +143,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
+         if (structured != null && structured.isNotEmpty) {
+           final lines = structured.first['line'] as List?;
+           if (lines != null) {
+-            final parsedLines = lines
+-                .map((l) => LyricLine(
+-                      startTime:
+-                          Duration(milliseconds: l['start'] as int? ?? 0),
+-                      text: l['value'] as String? ?? '',
+-                    ))
+-                .where((l) => l.text.trim().isNotEmpty)
+-                .toList();
++            final parsedLines = LrcParser.parseStructured(structured);
+             if (parsedLines.isNotEmpty) {
+               parsedLines.sort((a, b) => a.startTime.compareTo(b.startTime));
+               for (var i = 0; i < parsedLines.length - 1; i++) {
+diff --git a/lib/services/lrc_ttml_parser.dart b/lib/services/lrc_ttml_parser.dart
+index 543f050..e51dd77 100644
+--- a/lib/services/lrc_ttml_parser.dart
++++ b/lib/services/lrc_ttml_parser.dart
+@@ -1,6 +1,124 @@
++import 'dart:convert';
++
+ import '../models/lyric_line.dart';
++import '../models/lyric_word.dart';
+ 
+ class LrcParser {
++  static final RegExp _wordTag =
++      RegExp(r'<(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?>');
++  static final RegExp _voiceTag = RegExp(r'^(v\d+|[MFD]):\s*');
++
++  static Duration _time(RegExpMatch m) => Duration(
++        minutes: int.parse(m.group(1)!),
++        seconds: int.parse(m.group(2)!),
++        milliseconds: int.parse((m.group(3) ?? '').padRight(3, '0')),
++      );
++
++  /// Joins syllables to words: a piece that does not follow whitespace
++  /// belongs to the previous word.
++  static List<LyricWord> _joinWords(
++      List<({String text, Duration start, Duration end})> parts) {
++    final words = <LyricWord>[];
++    var boundary = true;
++    for (final part in parts) {
++      final text = part.text.trim();
++      if (text.isEmpty) {
++        boundary = true;
++        continue;
++      }
++      if (!boundary && part.text.trimLeft() == part.text) {
++        final last = words.removeLast();
++        words.add(LyricWord(
++            text: last.text + text,
++            startTime: last.startTime,
++            endTime: part.end));
++      } else {
++        words.add(LyricWord(
++            text: text, startTime: part.start, endTime: part.end));
++      }
++      boundary = part.text.trimRight() != part.text;
++    }
++    return words;
++  }
++
++  /// Words of an Enhanced LRC line. [fallbackEnd] closes the last word.
++  static List<LyricWord>? _elrcWords(String raw, Duration fallbackEnd) {
++    final tags = _wordTag.allMatches(raw).toList();
++    if (tags.isEmpty) return null;
++    final parts = <({String text, Duration start, Duration end})>[];
++    for (var i = 0; i < tags.length; i++) {
++      final last = i + 1 == tags.length;
++      final text =
++          raw.substring(tags[i].end, last ? raw.length : tags[i + 1].start);
++      final start = _time(tags[i]);
++      var end = last ? fallbackEnd : _time(tags[i + 1]);
++      if (end < start) end = start;
++      parts.add((text: text, start: start, end: end));
++    }
++    return _joinWords(parts);
++  }
++
++  /// Lines of an OpenSubsonic `structuredLyrics` response. With several
++  /// entries, the main one is used instead of a translation.
++  static List<LyricLine> parseStructured(List<dynamic> entries) {
++    final entry = entries.firstWhere(
++        (e) => e['kind'] == null || e['kind'] == 'main',
++        orElse: () => entries.first) as Map;
++    final offset = (entry['offset'] as num?)?.toInt() ?? 0;
++    Duration ms(num v) {
++      final t = v.toInt() - offset;
++      return Duration(milliseconds: t < 0 ? 0 : t);
++    }
++
++    final cueLines = <int, List<Map>>{};
++    for (final c in (entry['cueLine'] as List?) ?? const []) {
++      cueLines.putIfAbsent((c['index'] as num).toInt(), () => []).add(c as Map);
++    }
++
++    final raw = (entry['line'] as List?) ?? const [];
++    final result = <LyricLine>[];
++    for (var i = 0; i < raw.length; i++) {
++      final text = raw[i]['value'] as String? ?? '';
++      if (text.trim().isEmpty) continue;
++      List<LyricWord>? words;
++      // Overlapping voices stay line-synced.
++      if (cueLines[i]?.length == 1) {
++        final cueLine = cueLines[i]!.first;
++        final cues = (cueLine['cue'] as List?) ?? const [];
++        final bytes = utf8.encode(cueLine['value'] as String? ?? text);
++        final parts = <({String text, Duration start, Duration end})>[];
++        var pos = 0;
++        for (var j = 0; j < cues.length; j++) {
++          final cue = cues[j];
++          final from = (cue['byteStart'] as num?)?.toInt();
++          final to = (cue['byteEnd'] as num?)?.toInt();
++          final start = ms(cue['start'] as num);
++          final endValue = (cue['end'] ??
++              (j + 1 < cues.length ? cues[j + 1]['start'] : cueLine['end']));
++          final end = endValue == null ? start : ms(endValue as num);
++          // Text between two cues (usually spaces) ends a word.
++          if (from != null && from > pos && from <= bytes.length) {
++            final gap = utf8.decode(bytes.sublist(pos, from),
++                allowMalformed: true);
++            if (gap.trim() != gap) {
++              parts.add((text: ' ', start: start, end: start));
++            }
++          }
++          parts.add(
++              (text: cue['value'] as String? ?? '', start: start, end: end));
++          if (to != null) pos = to + 1;
++        }
++        if (parts.isNotEmpty) words = _joinWords(parts);
++      }
++      result.add(LyricLine(
++        text: text,
++        startTime: ms((raw[i]['start'] as num?) ?? 0),
++        words: words,
++      ));
++    }
++    return result;
++  }
++
+   static List<LyricLine> parseLrc(String content) {
+     final lines = content.split('\n');
+     final List<LyricLine> parsedLines = [];
+@@ -15,7 +133,11 @@ class LrcParser {
+       final matches = tagRegex.allMatches(trimmed).toList();
+       if (matches.isNotEmpty) {
+         final lastMatch = matches.last;
+-        final text = trimmed.substring(lastMatch.end).trim();
++        final body = trimmed
++            .substring(lastMatch.end)
++            .trim()
++            .replaceFirst(_voiceTag, '');
++        final text = body.replaceAll(_wordTag, '').trim();
+ 
+         if (text.isNotEmpty) {
+           for (final match in matches) {
+@@ -39,9 +161,20 @@ class LrcParser {
+               milliseconds: ms,
+             );
+ 
++            // Word tags are absolute: shift them for repeated lines.
++            final shift = duration - _time(matches.first);
++            final words = _elrcWords(
++                    body, _time(matches.first) + const Duration(seconds: 5))
++                ?.map((w) => LyricWord(
++                    text: w.text,
++                    startTime: w.startTime + shift,
++                    endTime: w.endTime + shift))
++                .toList();
++
+             parsedLines.add(LyricLine(
+               text: text,
+               startTime: duration,
++              words: words,
+             ));
+           }
+         }
+diff --git a/lib/services/subsonic_service.dart b/lib/services/subsonic_service.dart
+index fc99297..58d5924 100644
+--- a/lib/services/subsonic_service.dart
++++ b/lib/services/subsonic_service.dart
+@@ -1105,7 +1105,8 @@ class SubsonicService {
+       return null;
+     }
+     try {
+-      final response = await _request('getLyricsBySongId', {'id': songId});
++      final response = await _request(
++          'getLyricsBySongId', {'id': songId, 'enhanced': 'true'});
+       return response['lyricsList'] as Map<String, dynamic>?;
+     } catch (e) {
+       return null;
+diff --git a/lib/widgets/navigation/desktop_lyrics_panel.dart b/lib/widgets/navigation/desktop_lyrics_panel.dart
+index ece387c..17b1746 100644
+--- a/lib/widgets/navigation/desktop_lyrics_panel.dart
++++ b/lib/widgets/navigation/desktop_lyrics_panel.dart
+@@ -101,18 +101,13 @@ class _DesktopLyricsPanelState extends State<DesktopLyricsPanel> {
+         final structured = (rawLyrics['structuredLyrics'] ??
+             rawLyrics['lyricsList']?['structuredLyrics']) as List?;
+         if (structured != null && structured.isNotEmpty) {
+-          final first = structured.first;
++          final first = structured.firstWhere(
++              (e) => e['kind'] == null || e['kind'] == 'main',
++              orElse: () => structured.first);
+           final isSynced = first['synced'] == true;
+           final lines = first['line'] as List?;
+           if (lines != null) {
+-            final parsed = lines
+-                .map((l) => LyricLine(
+-                      startTime:
+-                          Duration(milliseconds: l['start'] as int? ?? 0),
+-                      text: l['value'] as String? ?? '',
+-                    ))
+-                .where((l) => l.text.trim().isNotEmpty)
+-                .toList();
++            final parsed = LrcParser.parseStructured(structured);
+             if (parsed.isNotEmpty) {
+               parsed.sort((a, b) => a.startTime.compareTo(b.startTime));
+               for (var i = 0; i < parsed.length - 1; i++) {
+diff --git a/test/services/lrc_parser_test.dart b/test/services/lrc_parser_test.dart
+index 4ad114f..e61a3bd 100644
+--- a/test/services/lrc_parser_test.dart
++++ b/test/services/lrc_parser_test.dart
+@@ -3,6 +3,34 @@ import 'package:musly/services/lrc_ttml_parser.dart';
+ 
+ void main() {
+   group('LrcParser', () {
++    test('parses Enhanced LRC word times and joins syllables', () {
++      final lines = LrcParser.parseLrc(
++          '[00:01.00]v1: <00:01.00>Hal<00:01.30>lo <00:01.60>Welt<00:02.00>');
++      expect(lines.single.text, equals('Hallo Welt'));
++      expect(lines.single.words!.map((w) => w.text), equals(['Hallo', 'Welt']));
++      expect(lines.single.words!.last.endTime, equals(const Duration(seconds: 2)));
++    });
++
++    test('parses OpenSubsonic cueLine data', () {
++      final lines = LrcParser.parseStructured([
++        {
++          'kind': 'main',
++          'line': [{'start': 1000, 'value': 'Über uns'}],
++          'cueLine': [
++            {
++              'index': 0,
++              'value': 'Über uns',
++              'cue': [
++                {'start': 1000, 'end': 1500, 'value': 'Über', 'byteStart': 0, 'byteEnd': 4},
++                {'start': 1500, 'end': 2000, 'value': 'uns', 'byteStart': 6, 'byteEnd': 8},
++              ]
++            }
++          ]
++        }
++      ]);
++      expect(lines.single.words!.map((w) => w.text), equals(['Über', 'uns']));
++    });
++
+     test('parses standard [mm:ss.xx] formatted LRC', () {
+       const content = '''
+ [00:12.50]First line
