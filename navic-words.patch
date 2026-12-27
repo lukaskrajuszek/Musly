@@ -1,0 +1,138 @@
+diff --git a/app/src/main/kotlin/paige/navic/domain/parser/ServerWordLyrics.kt b/app/src/main/kotlin/paige/navic/domain/parser/ServerWordLyrics.kt
+new file mode 100644
+index 0000000..16dcf05
+--- /dev/null
++++ b/app/src/main/kotlin/paige/navic/domain/parser/ServerWordLyrics.kt
+@@ -0,0 +1,68 @@
++/*
++ * SPDX-License-Identifier: GPL-3.0-only
++ */
++
++package paige.navic.domain.parser
++
++import kotlinx.serialization.json.Json
++import kotlinx.serialization.json.JsonArray
++import kotlinx.serialization.json.JsonElement
++import kotlinx.serialization.json.JsonObject
++import kotlinx.serialization.json.JsonPrimitive
++import kotlinx.serialization.json.contentOrNull
++
++/**
++ * Converts an OpenSubsonic `getLyricsBySongId?enhanced=true` response into the
++ * syllable JSON that [LyricsContentParser] already reads.
++ * Returns null if the server has no word times.
++ */
++object ServerWordLyrics {
++	private val voiceTag = Regex("""^\s*(v\d+|[MFD]):\s*""")
++
++	private operator fun JsonElement?.get(key: String): JsonElement? = (this as? JsonObject)?.let { it[key] }
++	private fun JsonElement?.list(): List<JsonElement> = (this as? JsonArray)?.toList() ?: emptyList()
++	private fun JsonElement?.string(): String? = (this as? JsonPrimitive)?.contentOrNull
++	private fun JsonElement?.long(): Long? = string()?.toLongOrNull()
++
++	fun toSyllableJson(response: String): String? {
++		val root = Json.parseToJsonElement(response)
++		val entries = root["subsonic-response"]["lyricsList"]["structuredLyrics"].list()
++		val entry = entries.firstOrNull { (it["kind"].string() ?: "main") == "main" } ?: return null
++		val offset = entry["offset"].long() ?: 0L
++		fun time(value: Long) = (value - offset).coerceAtLeast(0L)
++		val cueLines = entry["cueLine"].list().groupBy { it["index"].long() }
++
++		var hasWords = false
++		val lines = entry["line"].list().mapIndexedNotNull { index, line ->
++			val text = line["value"].string().orEmpty().replaceFirst(voiceTag, "")
++			val start = line["start"].long() ?: return@mapIndexedNotNull null
++			// Overlapping voices stay line-synced.
++			val cueLine = cueLines[index.toLong()]?.singleOrNull()
++			val cues = cueLine["cue"].list()
++			val syllables = cues.mapIndexedNotNull { i, cue ->
++				val word = cue["value"].string().orEmpty().replaceFirst(voiceTag, "").trim()
++				val begin = cue["start"].long()
++				if (word.isEmpty() || begin == null) return@mapIndexedNotNull null
++				val end = cue["end"].long()
++					?: cues.getOrNull(i + 1)["start"].long()
++					?: cueLine["end"].long()
++					?: begin
++				JsonObject(
++					mapOf(
++						"time" to JsonPrimitive(time(begin)),
++						"duration" to JsonPrimitive((end - begin).coerceAtLeast(0L)),
++						"text" to JsonPrimitive(word)
++					)
++				)
++			}
++			if (syllables.isNotEmpty()) hasWords = true
++			val fields = mutableMapOf<String, JsonElement>(
++				"time" to JsonPrimitive(time(start)),
++				"text" to JsonPrimitive(text)
++			)
++			if (syllables.isNotEmpty()) fields["syllabus"] = JsonArray(syllables)
++			JsonObject(fields)
++		}
++		return if (hasWords) JsonObject(mapOf("lyrics" to JsonArray(lines))).toString() else null
++	}
++}
+diff --git a/app/src/main/kotlin/paige/navic/domain/repository/LyricsRepository.kt b/app/src/main/kotlin/paige/navic/domain/repository/LyricsRepository.kt
+index cf1a53c..4432c4c 100644
+--- a/app/src/main/kotlin/paige/navic/domain/repository/LyricsRepository.kt
++++ b/app/src/main/kotlin/paige/navic/domain/repository/LyricsRepository.kt
+@@ -36,6 +36,7 @@ import paige.navic.domain.model.lyrics.LyricsLine
+ import paige.navic.domain.model.lyrics.LyricsProvider
+ import paige.navic.domain.model.lyrics.LyricsResult
+ import paige.navic.domain.parser.LyricsContentParser
++import paige.navic.domain.parser.ServerWordLyrics
+ import paige.navic.util.Logger
+ import kotlin.time.Duration.Companion.milliseconds
+ 
+@@ -111,6 +112,12 @@ class LyricsRepository(
+ 					}
+ 
+ 					LyricsProvider.Id.SERVER_PROVIDED -> {
++						val wordLyrics = fetchServerWordLyrics(song.id)
++						val wordLines = wordLyrics?.let { LyricsContentParser.parse(it) }
++						if (!wordLines.isNullOrEmpty()) {
++							rawContentToCache = wordLyrics
++							wordLines
++						} else {
+ 						val subsonicLyrics = sessionManager.api.getLyrics(song.id)
+ 
+ 						val lines = subsonicLyrics?.lines?.flatMap { line ->
+@@ -139,6 +146,7 @@ class LyricsRepository(
+ 							}
+ 						}
+ 						lines
++						}
+ 					}
+ 				}
+ 
+@@ -169,6 +177,30 @@ class LyricsRepository(
+ 		return null
+ 	}
+ 
++	// The bundled Subsonic library drops word times, so ask the server directly.
++	private suspend fun fetchServerWordLyrics(songId: String): String? = try {
++		// The cover art URL already carries the authentication parameters.
++		val authUrl = sessionManager.api.getCoverArtUrl(songId, null)
++		if (!authUrl.contains("/rest/getCoverArt")) {
++			null // not a Subsonic server
++		} else {
++			val endpoint = authUrl.replace("/rest/getCoverArt", "/rest/getLyricsBySongId")
++			val response = client.get(endpoint) {
++				url {
++					parameters["id"] = songId
++					parameters["f"] = "json"
++					parameters["enhanced"] = "true"
++				}
++			}
++			if (response.status.isSuccess()) {
++				ServerWordLyrics.toSyllableJson(response.bodyAsText())
++			} else null
++		}
++	} catch (ex: Exception) {
++		Logger.w("LyricsRepository", "failed fetching word lyrics", ex)
++		null
++	}
++
+ 	private suspend fun fetchRawLrcLib(song: DomainSong, config: LyricsConfig): String? {
+ 		return try {
+ 			val response = client.get(config.lrcLibBaseUrl) {
