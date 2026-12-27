@@ -6,8 +6,18 @@ jobs:
   apk:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - run: git apply musly-elrc.patch
+      - name: Eigenen Fork holen (für den Patch)
+        uses: actions/checkout@v4
+        with:
+          path: fork
+      - name: Neuesten Originalcode holen
+        uses: actions/checkout@v4
+        with:
+          repository: dddevid/Musly
+          path: app
+      - name: Patch anwenden
+        working-directory: app
+        run: git apply ../fork/musly-elrc.patch
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -18,11 +28,23 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
-          flutter-version: '3.47.7'
-      - run: flutter pub get
-      - run: flutter test test/services/lrc_parser_test.dart
-      - run: flutter build apk --debug
+          flutter-version: '3.47.7'   # bei Versionsfehlern hier anpassen
+      - name: Signaturschlüssel einrichten
+        working-directory: app/android
+        env:
+          KEY: ${{ secrets.KEYSTORE_BASE64 }}
+          PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          test -n "$KEY" && test -n "$PASS" || { echo "Secrets fehlen"; exit 1; }
+          echo "$KEY" | base64 -d > app/musly.jks
+          printf 'storeFile=musly.jks\nstorePassword=%s\nkeyAlias=musly\nkeyPassword=%s\n' "$PASS" "$PASS" > key.properties
+      - name: Testen und bauen
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter test test/services/lrc_parser_test.dart
+          flutter build apk --release
       - uses: actions/upload-artifact@v4
         with:
           name: musly-elrc-apk
-          path: build/app/outputs/flutter-apk/app-debug.apk
+          path: app/build/app/outputs/flutter-apk/app-release.apk
