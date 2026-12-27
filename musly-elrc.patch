@@ -19,10 +19,10 @@ index bb61069..8c9a11c 100644
                parsedLines.sort((a, b) => a.startTime.compareTo(b.startTime));
                for (var i = 0; i < parsedLines.length - 1; i++) {
 diff --git a/lib/services/lrc_ttml_parser.dart b/lib/services/lrc_ttml_parser.dart
-index 543f050..e51dd77 100644
+index 543f050..890164c 100644
 --- a/lib/services/lrc_ttml_parser.dart
 +++ b/lib/services/lrc_ttml_parser.dart
-@@ -1,6 +1,124 @@
+@@ -1,6 +1,140 @@
 +import 'dart:convert';
 +
  import '../models/lyric_line.dart';
@@ -103,14 +103,18 @@ index 543f050..e51dd77 100644
 +    final raw = (entry['line'] as List?) ?? const [];
 +    final result = <LyricLine>[];
 +    for (var i = 0; i < raw.length; i++) {
-+      final text = raw[i]['value'] as String? ?? '';
++      final text = (raw[i]['value'] as String? ?? '')
++          .trimLeft()
++          .replaceFirst(_voiceTag, '');
 +      if (text.trim().isEmpty) continue;
 +      List<LyricWord>? words;
 +      // Overlapping voices stay line-synced.
 +      if (cueLines[i]?.length == 1) {
 +        final cueLine = cueLines[i]!.first;
 +        final cues = (cueLine['cue'] as List?) ?? const [];
-+        final bytes = utf8.encode(cueLine['value'] as String? ?? text);
++        // Byte offsets refer to the unmodified line.
++        final bytes = utf8.encode(
++            cueLine['value'] as String? ?? raw[i]['value'] as String);
 +        final parts = <({String text, Duration start, Duration end})>[];
 +        var pos = 0;
 +        for (var j = 0; j < cues.length; j++) {
@@ -134,6 +138,18 @@ index 543f050..e51dd77 100644
 +          if (to != null) pos = to + 1;
 +        }
 +        if (parts.isNotEmpty) words = _joinWords(parts);
++        if (words != null && words.isNotEmpty) {
++          final first = words.first;
++          final rest = first.text.replaceFirst(_voiceTag, '');
++          if (rest.isEmpty) {
++            words.removeAt(0);
++          } else {
++            words[0] = LyricWord(
++                text: rest,
++                startTime: first.startTime,
++                endTime: first.endTime);
++          }
++        }
 +      }
 +      result.add(LyricLine(
 +        text: text,
@@ -147,7 +163,7 @@ index 543f050..e51dd77 100644
    static List<LyricLine> parseLrc(String content) {
      final lines = content.split('\n');
      final List<LyricLine> parsedLines = [];
-@@ -15,7 +133,11 @@ class LrcParser {
+@@ -15,7 +149,11 @@ class LrcParser {
        final matches = tagRegex.allMatches(trimmed).toList();
        if (matches.isNotEmpty) {
          final lastMatch = matches.last;
@@ -160,7 +176,7 @@ index 543f050..e51dd77 100644
  
          if (text.isNotEmpty) {
            for (final match in matches) {
-@@ -39,9 +161,20 @@ class LrcParser {
+@@ -39,9 +177,20 @@ class LrcParser {
                milliseconds: ms,
              );
  
@@ -223,10 +239,10 @@ index ece387c..17b1746 100644
                parsed.sort((a, b) => a.startTime.compareTo(b.startTime));
                for (var i = 0; i < parsed.length - 1; i++) {
 diff --git a/test/services/lrc_parser_test.dart b/test/services/lrc_parser_test.dart
-index 4ad114f..e61a3bd 100644
+index 4ad114f..78b19d4 100644
 --- a/test/services/lrc_parser_test.dart
 +++ b/test/services/lrc_parser_test.dart
-@@ -3,6 +3,34 @@ import 'package:musly/services/lrc_ttml_parser.dart';
+@@ -3,6 +3,54 @@ import 'package:musly/services/lrc_ttml_parser.dart';
  
  void main() {
    group('LrcParser', () {
@@ -236,6 +252,26 @@ index 4ad114f..e61a3bd 100644
 +      expect(lines.single.text, equals('Hallo Welt'));
 +      expect(lines.single.words!.map((w) => w.text), equals(['Hallo', 'Welt']));
 +      expect(lines.single.words!.last.endTime, equals(const Duration(seconds: 2)));
++    });
++
++    test('removes voice markers from server lyrics', () {
++      final lines = LrcParser.parseStructured([
++        {
++          'line': [{'start': 1000, 'value': 'v1:Hallo Welt'}],
++          'cueLine': [
++            {
++              'index': 0,
++              'value': 'v1:Hallo Welt',
++              'cue': [
++                {'start': 1000, 'end': 1500, 'value': 'v1:Hallo', 'byteStart': 0, 'byteEnd': 7},
++                {'start': 1500, 'end': 2000, 'value': 'Welt', 'byteStart': 9, 'byteEnd': 12},
++              ]
++            }
++          ]
++        }
++      ]);
++      expect(lines.single.text, equals('Hallo Welt'));
++      expect(lines.single.words!.map((w) => w.text), equals(['Hallo', 'Welt']));
 +    });
 +
 +    test('parses OpenSubsonic cueLine data', () {
