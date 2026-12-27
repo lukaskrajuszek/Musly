@@ -7,22 +7,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Eigenen Fork holen (für den Patch)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           path: fork
       - name: Neuesten Originalcode holen
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: dddevid/Musly
           path: app
       - name: Patch anwenden
         working-directory: app
         run: git apply ../fork/musly-elrc.patch
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
       - uses: subosito/flutter-action@v2
@@ -44,7 +44,7 @@ jobs:
           flutter pub get
           flutter test test/services/lrc_parser_test.dart
           flutter build apk --release
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: musly-elrc-apk
           path: app/build/app/outputs/flutter-apk/app-release.apk
