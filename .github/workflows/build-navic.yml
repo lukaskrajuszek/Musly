@@ -1,0 +1,41 @@
+name: Build Navic
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Eigenes Repository holen (für den Patch)
+        uses: actions/checkout@v5
+        with:
+          path: fork
+      - name: Neuesten Navic-Code holen
+        uses: actions/checkout@v5
+        with:
+          repository: ssalggnikool/Navic
+          path: app
+          submodules: recursive
+      - name: Patch anwenden
+        working-directory: app
+        run: git apply ../fork/navic-words.patch
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Bauen
+        working-directory: app
+        env:
+          KEY: ${{ secrets.KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: musly
+        run: |
+          test -n "$KEY" || { echo "Secrets fehlen"; exit 1; }
+          echo "$KEY" | base64 -d > "$RUNNER_TEMP/key.jks"
+          export SIGNING_STORE_FILE="$RUNNER_TEMP/key.jks"
+          ./gradlew assembleDefaultRelease
+      - uses: actions/upload-artifact@v6
+        with:
+          name: navic-words-apk
+          path: app/app/build/outputs/apk/default/release/*.apk
